@@ -36,6 +36,24 @@ CHUNK_CHARS = 7000      # long transcripts are summarised in pieces of this size
 BATCH_SIZE = 25         # videos per batch for the final account summary
 
 
+def free_gb(path) -> float:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return shutil.disk_usage(p).free / 1e9
+    except OSError:
+        return 999.0
+
+
+DISK_FULL_MSG = """
+!!! {drive} ड्राइव में जगह लगभग ख़त्म ({free:.1f} GB बची) — डाउनलोड रोक दिया गया।
+    उपाय: (1) उस ड्राइव से कुछ फ़ाइलें हटाएँ, या
+          (2) दोबारा चलाते समय दूसरी ड्राइव का फ़ोल्डर दें, या
+          (3) "रिपोर्ट के बाद वीडियो हटाएँ?" वाले सवाल पर y दबाएँ (--delete-videos)।
+"""
+
+
 def say(msg=""):
     print(msg, flush=True)
 
@@ -103,6 +121,7 @@ def ytdlp_options(dest: Path, cfg, archive: Path) -> dict:
                    else "b[ext=mp4]/b"),
         "merge_output_format": "mp4",
         "writeinfojson": True,
+        "allow_playlist_files": False,
         "download_archive": str(archive),
         "ignoreerrors": True,
         "retries": 5,
@@ -134,7 +153,8 @@ def archived_ids(archive: Path) -> set:
 def list_youtube(url: str, opts: dict, limit: int, skip_ids=frozenset()) -> list:
     """Returns up to `limit` NEW video links of a channel/playlist (videos + shorts + lives)."""
     import yt_dlp
-    flat = dict(opts, extract_flat="in_playlist", quiet=True, skip_download=True)
+    flat = dict(opts, extract_flat="in_playlist", quiet=True, skip_download=True,
+                writeinfojson=False, writesubtitles=False, writeautomaticsub=False)
     flat.pop("download_archive", None)
     found = []
 
@@ -181,9 +201,17 @@ def download_with_ytdlp(urls: list, dest: Path, cfg, archive: Path, new_limit=No
     lock = threading.Lock()
     done = [0]
 
+    stop = [False]
+
     def one(item):
         i, u = item
-        if new_limit and count_videos(dest) - start >= new_limit:
+        if stop[0] or (new_limit and count_videos(dest) - start >= new_limit):
+            return
+        if free_gb(dest) < cfg.min_free_gb:
+            with lock:
+                if not stop[0]:
+                    stop[0] = True
+                    say(DISK_FULL_MSG.format(drive=Path(dest).anchor, free=free_gb(dest)))
             return
         try:
             with yt_dlp.YoutubeDL(ytdlp_options(dest, cfg, archive)) as ydl:
@@ -201,6 +229,9 @@ def download_with_ytdlp(urls: list, dest: Path, cfg, archive: Path, new_limit=No
 
 
 def download_instagram(url: str, dest: Path, cfg, archive: Path):
+    if free_gb(dest) < cfg.min_free_gb:
+        say(DISK_FULL_MSG.format(drive=Path(dest).anchor, free=free_gb(dest)))
+        return
     m = re.search(r"instagram\.com/([^/?#]+)", url)
     user = m.group(1) if m else ""
     if user in ("reel", "reels", "p", "tv", ""):
@@ -369,7 +400,7 @@ def transcribe_local(video: Path, cfg):
         return "\n".join(lines), " ".join(plain), getattr(info, "duration", None)
     except Exception as e:
         say(f"   ! आवाज़ नहीं पढ़ी जा सकी ({e})")
-        return "", "", None
+        return None
 
 
 # ---- Online engines (Groq = free, Claude = paid) -------------------------- #
@@ -398,10 +429,17 @@ def audio_pieces(video: Path, tmp: Path, piece_min=20):
         old.unlink()
     if not shutil.which("ffmpeg"):
         return [video] if video.stat().st_size < 24_000_000 else []
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(video), "-vn",
+    if free_gb(tmp) < 0.3:
+        return []
+    subprocess.run(["ffmpeg", "-loglevel", "quiet", "-y", "-i", str(video), "-vn",
                     "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "segment",
                     "-segment_time", str(piece_min * 60), str(tmp / "piece_%03d.mp3")])
-    return sorted(tmp.glob("piece_*.mp3"))
+    pieces = sorted(tmp.glob("piece_*.mp3"))
+    if not pieces or any(p.stat().st_size < 1000 for p in pieces):
+        for p in pieces:
+            p.unlink(missing_ok=True)
+        return []                       # ffmpeg failed (e.g. disk full / no audio)
+    return pieces
 
 
 def transcribe_groq(video: Path, cfg):
@@ -429,6 +467,8 @@ def transcribe_groq(video: Path, cfg):
                 say(f"   (Groq लिमिट, {int(w) + 1} सेकंड रुककर फिर)")
                 time.sleep(w + 1)
                 continue
+            if r.status_code == 400 and "empty" in r.text.lower():
+                return None                       # nothing to send, don't retry
             if r.status_code in (401, 403):
                 say("   ! Groq key सही नहीं है, कंप्यूटर वाला Whisper चलेगा")
                 STATE["groq_audio_off"] = True
@@ -721,12 +761,13 @@ def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
         + (" (डाउनलोड के साथ-साथ)" if downloader else ""))
     if not downloader and not ready_videos(videos_root, False):
         return []
-    cfg.tmp_dir = str(out / ".tmp_audio")
+    import tempfile
+    cfg.tmp_dir = str(Path(tempfile.gettempdir()) / "social_video_report_audio")
     say("   आवाज़ → टेक्स्ट: " + ("Groq (ऑनलाइन, फ़्री)" if cfg.groq_key else "इसी कंप्यूटर पर (Whisper)"))
     say("   रिपोर्ट लिखने वाला AI: " + ("Claude (ऑनलाइन)" if cfg.claude_key else
         "Groq (ऑनलाइन, फ़्री)" if cfg.groq_key else "इसी कंप्यूटर पर (Ollama)"))
 
-    results, done, n = [], set(), 0
+    done, n = set(), 0
     while True:
         downloading = downloader is not None and downloader.is_alive()
         pending = [f for f in ready_videos(videos_root, downloading) if f not in done]
@@ -741,12 +782,19 @@ def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
             info = video_info(f, videos_root)
             cache = rep_dir / f"{info['id']}.json"
             if cache.exists():                 # already done earlier -> skip (resume)
-                results.append(json.loads(cache.read_text(encoding="utf-8")))
-                continue
+                old = json.loads(cache.read_text(encoding="utf-8"))
+                # reports made by an older version without any speech are retried once
+                if old.get("transcript_chars") or old.get("silent_checked"):
+                    continue
             say(f"\n[रिपोर्ट {n}] {info['title'][:70]}")
             t0 = time.time()
             say("   आवाज़ → टेक्स्ट ...")
-            timed, plain, dur = transcribe(f, cfg)
+            res = transcribe(f, cfg)
+            if res is None:
+                say("   ! ये वीडियो अभी छोड़ा गया, अगली बार दोबारा कोशिश होगी")
+                continue
+            timed, plain, dur = res
+            info["silent_checked"] = True
             if not info["duration"] and dur:
                 info["duration"] = round(dur)
             (tr_dir / f"{info['id']}.txt").write_text(
@@ -758,7 +806,18 @@ def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
             cache.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
             (rep_dir / f"{info['id']}.md").write_text(video_markdown(info), encoding="utf-8")
             say(f"   ✓ {info['topic']}  ({int(time.time() - t0)} सेकंड)")
-            results.append(info)
+            if cfg.delete_videos:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    # every report made so far (also of videos deleted earlier to save space)
+    results = []
+    for j in sorted(rep_dir.glob("*.json")):
+        try:
+            results.append(json.loads(j.read_text(encoding="utf-8")))
+        except Exception:
+            pass
     return results
 
 
@@ -981,6 +1040,9 @@ def interactive(cfg):
         cfg.out = ask("वीडियो और रिपोर्ट कहाँ सेव हों (फ़ोल्डर पाथ)", str(Path.home() / "Desktop" / "SocialReports"))
         m = ask("कितने नए वीडियो डाउनलोड करने हैं? सारे वीडियो के लिए सीधे Enter दबाएँ", "सभी")
         cfg.max = int(m) if m.isdigit() else 0
+        say(f"   (इस ड्राइव में अभी {free_gb(cfg.out):.0f} GB ख़ाली है। 100 वीडियो ≈ 7–15 GB)")
+        d = ask("जगह बचानी है? रिपोर्ट बनने के बाद वीडियो फ़ाइल हटा दें? (y/n)", "n")
+        cfg.delete_videos = d.lower().startswith("y")
         if choice in ("2", "3"):
             say("\nInstagram/Facebook के लिए लॉगिन चाहिए। Firefox में लॉगिन रखें (Chrome/Edge से अक्सर नहीं चलता)।")
             c = ask("cookies.txt फ़ाइल का पाथ दें, या Enter दबाकर Firefox इस्तेमाल करें", "")
@@ -1024,6 +1086,10 @@ def main():
     ap.add_argument("--url", help="account / channel link, or a .txt file with video links")
     ap.add_argument("--out", help="folder where videos & reports are saved")
     ap.add_argument("--max", type=int, default=0, help="how many NEW videos to download (0 = all, default)")
+    ap.add_argument("--delete-videos", action="store_true",
+                    help="delete each video after its report is made (saves disk space)")
+    ap.add_argument("--min-free-gb", type=float, default=3.0,
+                    help="stop downloading when free disk space is below this (default 3 GB)")
     ap.add_argument("--parallel", type=int, default=4,
                     help="videos downloaded at the same time for YouTube/Facebook (default 4)")
     ap.add_argument("--browser", help="take login cookies from this browser (firefox recommended)")
@@ -1085,5 +1151,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except OSError as e:
+        if getattr(e, "errno", None) == 28 or "No space left" in str(e):
+            say("\n!!! डिस्क भर गई। कुछ जगह ख़ाली करके दोबारा चलाएँ — काम वहीं से आगे शुरू होगा।")
+        else:
+            raise
     except KeyboardInterrupt:
         say("\nरोका गया। दोबारा चलाने पर वहीं से शुरू होगा जहाँ छोड़ा था।")
