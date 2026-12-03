@@ -124,8 +124,15 @@ def ytdlp_options(dest: Path, cfg, archive: Path) -> dict:
     return opts
 
 
-def list_youtube(url: str, opts: dict, limit: int) -> list:
-    """Returns up to `limit` video links of a channel/playlist (videos + shorts + lives)."""
+def archived_ids(archive: Path) -> set:
+    if not archive.exists():
+        return set()
+    return {l.split()[-1] for l in archive.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if l.strip()}
+
+
+def list_youtube(url: str, opts: dict, limit: int, skip_ids=frozenset()) -> list:
+    """Returns up to `limit` NEW video links of a channel/playlist (videos + shorts + lives)."""
     import yt_dlp
     flat = dict(opts, extract_flat="in_playlist", quiet=True, skip_download=True)
     flat.pop("download_archive", None)
@@ -151,6 +158,8 @@ def list_youtube(url: str, opts: dict, limit: int) -> list:
                 continue
             if e.get("_type") == "playlist" or e.get("ie_key") == "YoutubeTab":
                 walk(eu, depth + 1)
+            elif e.get("id") in skip_ids:
+                continue                          # downloaded in an earlier run
             else:
                 found.append(eu)
 
@@ -158,11 +167,20 @@ def list_youtube(url: str, opts: dict, limit: int) -> list:
     return found[:limit]
 
 
-def download_with_ytdlp(urls: list, dest: Path, cfg, archive: Path):
+def count_videos(dest: Path) -> int:
+    return sum(1 for p in dest.glob("*") if p.suffix.lower() in VIDEO_EXT
+               and not re.search(r"\.f\d+\.\w+$", p.name) and ".part" not in p.name)
+
+
+def download_with_ytdlp(urls: list, dest: Path, cfg, archive: Path, new_limit=None):
     import yt_dlp
     opts = ytdlp_options(dest, cfg, archive)
+    start = count_videos(dest)
     with yt_dlp.YoutubeDL(opts) as ydl:
         for i, u in enumerate(urls, 1):
+            if new_limit and count_videos(dest) - start >= new_limit:
+                say(f"{new_limit} नए वीडियो हो गए, डाउनलोड पूरा।")
+                break
             say(f"\n[{i}/{len(urls)}] {u}")
             try:
                 ydl.download([u])
@@ -178,7 +196,7 @@ def download_instagram(url: str, dest: Path, cfg, archive: Path):
     else:
         target = f"https://www.instagram.com/{user}/reels/"
     cmd = [sys.executable, "-m", "gallery_dl",
-           "--range", f"1-{cfg.max}",
+           "--range", f"1-{count_videos(dest) + cfg.max}",
            "--write-metadata",
            "--download-archive", str(archive),
            "--filter", "extension in ('mp4', 'webm', 'mov', 'm4v')",
@@ -189,6 +207,8 @@ def download_instagram(url: str, dest: Path, cfg, archive: Path):
     elif cfg.browser:
         cmd += ["--cookies-from-browser", cfg.browser]
     cmd.append(target)
+    if count_videos(dest):
+        say(f"{count_videos(dest)} वीडियो पहले से डाउनलोड हैं, उनके आगे के {cfg.max} नए लिए जाएँगे।")
     say("चल रहा है: gallery-dl " + target)
     subprocess.run(cmd)
 
@@ -203,8 +223,11 @@ def step_download(cfg, out: Path) -> Path:
     if platform == "youtube":
         opts = ytdlp_options(dest, cfg, archive)
         say("वीडियो की लिस्ट बन रही है...")
-        urls = list_youtube(cfg.url, opts, cfg.max)
-        say(f"{len(urls)} वीडियो मिले।")
+        done_ids = archived_ids(archive)
+        if done_ids:
+            say(f"{len(done_ids)} वीडियो पहले से डाउनलोड हैं, वो छोड़े जाएँगे।")
+        urls = list_youtube(cfg.url, opts, cfg.max, done_ids)
+        say(f"{len(urls)} नए वीडियो मिले।")
         download_with_ytdlp(urls, dest, cfg, archive)
     elif platform == "instagram":
         download_instagram(cfg.url, dest, cfg, out / ".downloaded_instagram.sqlite3")
@@ -214,9 +237,9 @@ def step_download(cfg, out: Path) -> Path:
             urls = [l.strip() for l in lines if l.strip().startswith("http")]
         else:
             urls = [cfg.url]
-        urls = list(dict.fromkeys(urls))[: cfg.max]
-        say(f"{len(urls)} लिंक मिले।")
-        download_with_ytdlp(urls, dest, cfg, archive)
+        urls = list(dict.fromkeys(urls))
+        say(f"{len(urls)} लिंक मिले (पहले से डाउनलोड वाले अपने-आप छूट जाएँगे)।")
+        download_with_ytdlp(urls, dest, cfg, archive, new_limit=cfg.max)
     return out / "videos"
 
 
@@ -934,6 +957,7 @@ def interactive(cfg):
     say("2) Instagram अकाउंट  उदाहरण: https://www.instagram.com/username/")
     say("3) Facebook          (वीडियो लिंक वाली .txt फ़ाइल, README देखें)")
     say("4) सिर्फ़ रिपोर्ट      (पहले से डाउनलोड किए वीडियो वाला फ़ोल्डर)")
+    say("(दोबारा चलाने पर पहले वाले वीडियो छूट जाते हैं, सिर्फ़ नए डाउनलोड होते हैं)")
     choice = ask("नंबर चुनें", "1")
     if choice == "4":
         cfg.process_only = ask("वीडियो वाले फ़ोल्डर का पाथ")
@@ -943,7 +967,7 @@ def interactive(cfg):
         cfg.url = ask("अकाउंट का लिंक")
     if choice != "4":
         cfg.out = ask("वीडियो और रिपोर्ट कहाँ सेव हों (फ़ोल्डर पाथ)", str(Path.home() / "Desktop" / "SocialReports"))
-        cfg.max = int(ask("ज़्यादा से ज़्यादा कितने वीडियो", "150"))
+        cfg.max = int(ask("कितने नए वीडियो डाउनलोड करने हैं", "150"))
         if choice in ("2", "3"):
             say("\nInstagram/Facebook के लिए लॉगिन चाहिए। Firefox में लॉगिन रखें (Chrome/Edge से अक्सर नहीं चलता)।")
             c = ask("cookies.txt फ़ाइल का पाथ दें, या Enter दबाकर Firefox इस्तेमाल करें", "")
@@ -986,7 +1010,7 @@ def main():
     ap = argparse.ArgumentParser(description="Download account videos and build a Hindi report.")
     ap.add_argument("--url", help="account / channel link, or a .txt file with video links")
     ap.add_argument("--out", help="folder where videos & reports are saved")
-    ap.add_argument("--max", type=int, default=150, help="maximum videos (default 150)")
+    ap.add_argument("--max", type=int, default=150, help="how many NEW videos to download (default 150)")
     ap.add_argument("--browser", help="take login cookies from this browser (firefox recommended)")
     ap.add_argument("--cookies-file", help="cookies.txt exported from your browser")
     ap.add_argument("--process-only", help="skip download; analyse videos already in this folder")
