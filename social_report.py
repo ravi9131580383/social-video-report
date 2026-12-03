@@ -173,19 +173,31 @@ def count_videos(dest: Path) -> int:
 
 
 def download_with_ytdlp(urls: list, dest: Path, cfg, archive: Path, new_limit=None):
+    """Downloads several videos at the same time (cfg.parallel)."""
+    import threading
     import yt_dlp
-    opts = ytdlp_options(dest, cfg, archive)
+    from concurrent.futures import ThreadPoolExecutor
     start = count_videos(dest)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        for i, u in enumerate(urls, 1):
-            if new_limit and count_videos(dest) - start >= new_limit:
-                say(f"{new_limit} नए वीडियो हो गए, डाउनलोड पूरा।")
-                break
-            say(f"\n[{i}/{len(urls)}] {u}")
-            try:
+    lock = threading.Lock()
+    done = [0]
+
+    def one(item):
+        i, u = item
+        if new_limit and count_videos(dest) - start >= new_limit:
+            return
+        try:
+            with yt_dlp.YoutubeDL(ytdlp_options(dest, cfg, archive)) as ydl:
                 ydl.download([u])
-            except Exception as e:          # one bad video must not stop the rest
-                say(f"   ! छोड़ दिया गया: {e}")
+        except Exception as e:              # one bad video must not stop the rest
+            say(f"   ! छोड़ दिया गया ({u}): {e}")
+        with lock:
+            done[0] += 1
+            say(f"[डाउनलोड {done[0]}/{len(urls)}] {u}")
+
+    workers = max(1, cfg.parallel)
+    say(f"एक साथ {workers} वीडियो डाउनलोड होंगे।")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(one, enumerate(urls, 1)))
 
 
 def download_instagram(url: str, dest: Path, cfg, archive: Path):
@@ -208,7 +220,7 @@ def download_instagram(url: str, dest: Path, cfg, archive: Path):
         cmd += ["--cookies-from-browser", cfg.browser]
     cmd.append(target)
     if count_videos(dest):
-        say(f"{count_videos(dest)} वीडियो पहले से डाउनलोड हैं, उनके आगे के {cfg.max} नए लिए जाएँगे।")
+        say(f"{count_videos(dest)} वीडियो पहले से डाउनलोड हैं, सिर्फ़ नए लिए जाएँगे।")
     say("चल रहा है: gallery-dl " + target)
     subprocess.run(cmd)
 
@@ -967,7 +979,8 @@ def interactive(cfg):
         cfg.url = ask("अकाउंट का लिंक")
     if choice != "4":
         cfg.out = ask("वीडियो और रिपोर्ट कहाँ सेव हों (फ़ोल्डर पाथ)", str(Path.home() / "Desktop" / "SocialReports"))
-        cfg.max = int(ask("कितने नए वीडियो डाउनलोड करने हैं", "150"))
+        m = ask("कितने नए वीडियो डाउनलोड करने हैं? सारे वीडियो के लिए सीधे Enter दबाएँ", "सभी")
+        cfg.max = int(m) if m.isdigit() else 0
         if choice in ("2", "3"):
             say("\nInstagram/Facebook के लिए लॉगिन चाहिए। Firefox में लॉगिन रखें (Chrome/Edge से अक्सर नहीं चलता)।")
             c = ask("cookies.txt फ़ाइल का पाथ दें, या Enter दबाकर Firefox इस्तेमाल करें", "")
@@ -1010,7 +1023,9 @@ def main():
     ap = argparse.ArgumentParser(description="Download account videos and build a Hindi report.")
     ap.add_argument("--url", help="account / channel link, or a .txt file with video links")
     ap.add_argument("--out", help="folder where videos & reports are saved")
-    ap.add_argument("--max", type=int, default=150, help="how many NEW videos to download (default 150)")
+    ap.add_argument("--max", type=int, default=0, help="how many NEW videos to download (0 = all, default)")
+    ap.add_argument("--parallel", type=int, default=4,
+                    help="videos downloaded at the same time for YouTube/Facebook (default 4)")
     ap.add_argument("--browser", help="take login cookies from this browser (firefox recommended)")
     ap.add_argument("--cookies-file", help="cookies.txt exported from your browser")
     ap.add_argument("--process-only", help="skip download; analyse videos already in this folder")
@@ -1040,6 +1055,8 @@ def main():
     if asking:
         cfg = interactive(cfg)
     setup_keys(cfg, asking or cfg.setup_keys)
+    if not cfg.max or cfg.max < 0:
+        cfg.max = 100000                       # 0 = all videos of the account
     if cfg.offline:
         cfg.groq_key = cfg.claude_key = ""
 
