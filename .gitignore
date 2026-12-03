@@ -1,0 +1,4 @@
+keys.json
+__pycache__/
+*.pyc
+.tmp_audio/

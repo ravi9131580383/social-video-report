@@ -1,0 +1,6 @@
+yt-dlp[default]
+gallery-dl
+faster-whisper
+requests
+openpyxl
+markdown
