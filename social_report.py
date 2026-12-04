@@ -459,11 +459,20 @@ def wait_seconds(resp, default=20.0):
     return default
 
 
+def safe_unlink(p: Path):
+    for _ in range(3):
+        try:
+            p.unlink(missing_ok=True)
+            return
+        except OSError:
+            time.sleep(1)
+
+
 def audio_pieces(video: Path, tmp: Path, piece_min=20):
     """Small mono mp3 pieces (Groq free tier accepts max 25 MB per file)."""
     tmp.mkdir(parents=True, exist_ok=True)
     for old in tmp.glob("piece_*.mp3"):
-        old.unlink()
+        safe_unlink(old)
     if not shutil.which("ffmpeg"):
         return [video] if video.stat().st_size < 24_000_000 else []
     if free_gb(tmp) < 0.3:
@@ -474,7 +483,7 @@ def audio_pieces(video: Path, tmp: Path, piece_min=20):
     pieces = sorted(tmp.glob("piece_*.mp3"))
     if not pieces or any(p.stat().st_size < 1000 for p in pieces):
         for p in pieces:
-            p.unlink(missing_ok=True)
+            safe_unlink(p)
         return []                       # ffmpeg failed (e.g. disk full / no audio)
     return pieces
 
@@ -528,7 +537,7 @@ def transcribe_groq(video: Path, cfg):
             return None
     for p in pieces:
         if p != video:
-            p.unlink(missing_ok=True)
+            safe_unlink(p)
     return "\n".join(lines), " ".join(plain), offset or None
 
 
@@ -787,6 +796,41 @@ def ready_videos(videos_root: Path, downloading: bool) -> list:
     return sorted(out)
 
 
+def process_one(f: Path, n: int, videos_root: Path, rep_dir: Path, tr_dir: Path, cfg):
+    info = video_info(f, videos_root)
+    cache = rep_dir / f"{info['id']}.json"
+    if cache.exists():                 # already done earlier -> skip (resume)
+        old = json.loads(cache.read_text(encoding="utf-8"))
+        # reports made by an older version without any speech are retried once
+        if old.get("transcript_chars") or old.get("silent_checked"):
+            return
+    say(f"\n[रिपोर्ट {n}] {info['title'][:70]}")
+    t0 = time.time()
+    say("   आवाज़ → टेक्स्ट ...")
+    res = transcribe(f, cfg)
+    if res is None:
+        say("   ! ये वीडियो अभी छोड़ा गया, अगली बार दोबारा कोशिश होगी")
+        return
+    timed, plain, dur = res
+    info["silent_checked"] = True
+    if not info["duration"] and dur:
+        info["duration"] = round(dur)
+    (tr_dir / f"{info['id']}.txt").write_text(
+        f"{info['title']}\n{info['url']}\n\n{timed or '(बोली गई बात नहीं मिली)'}",
+        encoding="utf-8")
+    say("   AI रिपोर्ट ...")
+    info.update(analyse_video(info, plain, cfg))
+    info["transcript_chars"] = len(plain)
+    cache.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    (rep_dir / f"{info['id']}.md").write_text(video_markdown(info), encoding="utf-8")
+    say(f"   ✓ {info['topic']}  ({int(time.time() - t0)} सेकंड)")
+    if cfg.delete_videos:
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
 def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
     rep_dir = out / "reports" / "videos"
     tr_dir = out / "transcripts"
@@ -799,7 +843,7 @@ def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
     if not downloader and not ready_videos(videos_root, False):
         return []
     import tempfile
-    cfg.tmp_dir = str(Path(tempfile.gettempdir()) / "social_video_report_audio")
+    cfg.tmp_dir = tempfile.mkdtemp(prefix="svr_audio_")   # own folder, so two windows never clash
     say("   आवाज़ → टेक्स्ट: " + ("Groq (ऑनलाइन, फ़्री)" if cfg.groq_key else "इसी कंप्यूटर पर (Whisper)"))
     say("   रिपोर्ट लिखने वाला AI: " + ("Claude (ऑनलाइन)" if cfg.claude_key else
         "Groq (ऑनलाइन, फ़्री)" if cfg.groq_key else "इसी कंप्यूटर पर (Ollama)"))
@@ -816,38 +860,15 @@ def step_process(cfg, videos_root: Path, out: Path, downloader=None) -> list:
         for f in pending:
             done.add(f)
             n += 1
-            info = video_info(f, videos_root)
-            cache = rep_dir / f"{info['id']}.json"
-            if cache.exists():                 # already done earlier -> skip (resume)
-                old = json.loads(cache.read_text(encoding="utf-8"))
-                # reports made by an older version without any speech are retried once
-                if old.get("transcript_chars") or old.get("silent_checked"):
-                    continue
-            say(f"\n[रिपोर्ट {n}] {info['title'][:70]}")
-            t0 = time.time()
-            say("   आवाज़ → टेक्स्ट ...")
-            res = transcribe(f, cfg)
-            if res is None:
-                say("   ! ये वीडियो अभी छोड़ा गया, अगली बार दोबारा कोशिश होगी")
-                continue
-            timed, plain, dur = res
-            info["silent_checked"] = True
-            if not info["duration"] and dur:
-                info["duration"] = round(dur)
-            (tr_dir / f"{info['id']}.txt").write_text(
-                f"{info['title']}\n{info['url']}\n\n{timed or '(बोली गई बात नहीं मिली)'}",
-                encoding="utf-8")
-            say("   AI रिपोर्ट ...")
-            info.update(analyse_video(info, plain, cfg))
-            info["transcript_chars"] = len(plain)
-            cache.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-            (rep_dir / f"{info['id']}.md").write_text(video_markdown(info), encoding="utf-8")
-            say(f"   ✓ {info['topic']}  ({int(time.time() - t0)} सेकंड)")
-            if cfg.delete_videos:
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+            try:
+                process_one(f, n, videos_root, rep_dir, tr_dir, cfg)
+            except OSError as e:
+                if getattr(e, "errno", None) == 28 or "No space left" in str(e):
+                    raise
+                say(f"   ! इस वीडियो में गड़बड़ ({e}) — छोड़ा गया, अगली बार दोबारा कोशिश होगी")
+            except Exception as e:
+                say(f"   ! इस वीडियो में गड़बड़ ({e}) — छोड़ा गया, अगली बार दोबारा कोशिश होगी")
+    shutil.rmtree(cfg.tmp_dir, ignore_errors=True)
     # every report made so far (also of videos deleted earlier to save space)
     results = []
     for j in sorted(rep_dir.glob("*.json")):
