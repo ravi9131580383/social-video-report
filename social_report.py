@@ -54,6 +54,41 @@ DISK_FULL_MSG = """
 """
 
 
+FIREFOX_LIKE = {"firefox": [r"Mozilla\Firefox\Profiles"], "zen": [r"zen\Profiles"],
+                "floorp": [r"Floorp\Profiles"], "librewolf": [r"librewolf\Profiles"],
+                "waterfox": [r"Waterfox\Profiles"]}
+
+
+def find_browser_profile(browser: str):
+    """Folder of the most recently used Firefox-type profile (normal, Microsoft Store, etc.)."""
+    if browser not in FIREFOX_LIKE:
+        return None
+    appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
+    local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    roots = [appdata / sub for sub in FIREFOX_LIKE[browser]]
+    if browser == "firefox":   # Microsoft Store version keeps profiles somewhere else
+        roots += [p / "LocalCache/Roaming/Mozilla/Firefox/Profiles"
+                  for p in (local / "Packages").glob("Mozilla.Firefox*")]
+        roots += [Path.home() / "scoop/persist/firefox/profile"]
+    found = []
+    for r in roots:
+        if r.exists():
+            found += [c for c in r.rglob("cookies.sqlite")]
+    if not found:
+        return None
+    return max(found, key=lambda c: c.stat().st_mtime).parent
+
+
+def browser_cookie_spec(cfg):
+    """(browser, profile_dir) – profile_dir is None if not found."""
+    prof = find_browser_profile(cfg.browser)
+    if cfg.browser in FIREFOX_LIKE and prof is None:
+        say("\n!!! Firefox का लॉगिन (cookies) इस कंप्यूटर पर नहीं मिला।")
+        say("    क्या Firefox में Instagram/Facebook पर लॉगिन किया है? अगर हाँ, तो README में")
+        say("    'cookies.txt' वाला तरीका अपनाएँ और टूल में उस फ़ाइल का पाथ दें।\n")
+    return cfg.browser, prof
+
+
 def say(msg=""):
     print(msg, flush=True)
 
@@ -139,7 +174,8 @@ def ytdlp_options(dest: Path, cfg, archive: Path) -> dict:
     if cfg.cookies_file:
         opts["cookiefile"] = cfg.cookies_file
     elif cfg.browser:
-        opts["cookiesfrombrowser"] = (cfg.browser,)
+        b, prof = cfg.browser_spec
+        opts["cookiesfrombrowser"] = (b, str(prof)) if prof else (b,)
     return opts
 
 
@@ -248,7 +284,8 @@ def download_instagram(url: str, dest: Path, cfg, archive: Path):
     if cfg.cookies_file:
         cmd += ["--cookies", cfg.cookies_file]
     elif cfg.browser:
-        cmd += ["--cookies-from-browser", cfg.browser]
+        b, prof = cfg.browser_spec
+        cmd += ["--cookies-from-browser", f"{b}:{prof}" if prof else b]
     cmd.append(target)
     if count_videos(dest):
         say(f"{count_videos(dest)} वीडियो पहले से डाउनलोड हैं, सिर्फ़ नए लिए जाएँगे।")
@@ -1045,7 +1082,7 @@ def interactive(cfg):
         cfg.delete_videos = d.lower().startswith("y")
         if choice in ("2", "3"):
             say("\nInstagram/Facebook के लिए लॉगिन चाहिए। Firefox में लॉगिन रखें (Chrome/Edge से अक्सर नहीं चलता)।")
-            c = ask("cookies.txt फ़ाइल का पाथ दें, या Enter दबाकर Firefox इस्तेमाल करें", "")
+            c = ask("cookies.txt फ़ाइल का पाथ दें, या Enter दबाकर Firefox इस्तेमाल करें", "").strip('"')
             if c:
                 cfg.cookies_file = c
             else:
@@ -1121,6 +1158,9 @@ def main():
     if asking:
         cfg = interactive(cfg)
     setup_keys(cfg, asking or cfg.setup_keys)
+    cfg.browser_spec = browser_cookie_spec(cfg) if cfg.browser else (None, None)
+    if cfg.browser and cfg.browser_spec[1]:
+        say(f"Firefox लॉगिन मिला: {cfg.browser_spec[1]}")
     if not cfg.max or cfg.max < 0:
         cfg.max = 100000                       # 0 = all videos of the account
     if cfg.offline:

@@ -71,7 +71,12 @@ key `keys.json` फ़ाइल में सेव हो जाती है, 
 ## 5. Instagram और Facebook के लिए लॉगिन
 Instagram और Facebook बिना लॉगिन के वीडियो नहीं देते।
 - **सबसे आसान तरीक़ा:** **Firefox** ब्राउज़र इंस्टॉल करें, उसमें Instagram/Facebook पर लॉगिन करें, फिर Firefox बंद कर दें। टूल पूछे तो सीधे Enter दबा दें।
-- **दूसरा तरीक़ा:** Chrome में "Get cookies.txt LOCALLY" एक्सटेंशन लगाएँ, Instagram खोलकर `cookies.txt` एक्सपोर्ट करें, और टूल पूछे तो उस फ़ाइल का पाथ दें।
+- **दूसरा तरीक़ा (cookies.txt), जब पहला न चले:**
+  1. Firefox में **cookies.txt** एक्सटेंशन जोड़ें: https://addons.mozilla.org/firefox/addon/cookies-txt/ (Chrome में "Get cookies.txt LOCALLY" एक्सटेंशन)
+  2. instagram.com खोलें (लॉगिन रहें), ऊपर एक्सटेंशन के आइकन पर क्लिक करें, फिर **Current Site** चुनें
+  3. एक `.txt` फ़ाइल Downloads में सेव हो जाएगी
+  4. टूल "cookies.txt फ़ाइल का पाथ" पूछे, तो उस फ़ाइल को cmd विंडो में खींचकर छोड़ दें
+  - ये फ़ाइल आपके लॉगिन जैसी है, इसे किसी को न भेजें
 - Chrome/Edge से सीधे लॉगिन अक्सर नहीं चलता, क्योंकि Windows वहाँ cookies लॉक रखता है।
 - सलाह: इसके लिए अपना कोई दूसरा (सेकेंडरी) अकाउंट इस्तेमाल करें। बहुत ज़्यादा डाउनलोड करने पर Instagram कुछ घंटे के लिए रोक लगा सकता है।
 
